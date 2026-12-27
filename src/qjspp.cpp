@@ -1,5 +1,6 @@
 #include "qjspp.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -9,8 +10,199 @@
 
 namespace qjspp {
 
+    namespace {
+        std::atomic<JSClassID> g_native_fn_class_id{0};
+        std::atomic<JSClassID> g_fn_meta_class_id{0};
+    } // namespace
+
+    std::string JsError::to_string() const {
+        std::string result = message;
+        if (!filename.empty() && line_number >= 0) {
+            result += " (" + filename + ":" + std::to_string(line_number) + ")";
+        }
+        if (!stack.empty()) {
+            result += "\nStack Trace:\n" + stack;
+        }
+        return result;
+    }
+
+    std::string QJSVersion::to_string() const {
+        return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+    }
+
+    TypeErasedFn::~TypeErasedFn() {
+        if (ptr && deleter) {
+            deleter(ptr);
+        }
+    }
+
+    namespace detail {
+
+        JSClassID ensure_class_id(
+            JSContext* ctx,
+            JSClassID& class_id,
+            const char* class_name,
+            void (*finalizer)(JSRuntime*, JSValue)
+        ) {
+            JSRuntime* rt = JS_GetRuntime(ctx);
+            if (class_id == 0) {
+                JS_NewClassID(rt, &class_id);
+            }
+            if (!JS_IsRegisteredClass(rt, class_id)) {
+                JSClassDef class_def{};
+                class_def.class_name = class_name;
+                class_def.finalizer = finalizer;
+                JS_NewClass(rt, class_id, &class_def);
+            }
+            return class_id;
+        }
+
+        JSValue make_function_opaque_raw(
+            JSContext* ctx,
+            void* fn_ptr,
+            void (*deleter)(void*)
+        ) {
+            if (!ctx || !fn_ptr) return JS_UNDEFINED;
+
+            JSRuntime* rt = JS_GetRuntime(ctx);
+            JSClassID class_id = g_fn_meta_class_id.load(std::memory_order_relaxed);
+
+            if (class_id == 0) {
+                JS_NewClassID(rt, &class_id);
+                g_fn_meta_class_id.store(class_id, std::memory_order_relaxed);
+            }
+
+            if (!JS_IsRegisteredClass(rt, class_id)) {
+                JSClassDef class_def{};
+                class_def.class_name = "CppFunctionMetadata";
+                class_def.finalizer = [](JSRuntime*, JSValue val) {
+                    JSClassID current_id = g_fn_meta_class_id.load(std::memory_order_relaxed);
+                    auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, current_id));
+                    delete wrapper;
+                };
+                JS_NewClass(rt, class_id, &class_def);
+            }
+
+            auto* wrapper = new TypeErasedFn{
+                .ptr = fn_ptr,
+                .deleter = deleter
+            };
+
+            JSValue opaque_val = JS_NewObjectClass(ctx, class_id);
+            if (JS_IsException(opaque_val)) {
+                delete wrapper;
+                return JS_UNDEFINED;
+            }
+
+            JS_SetOpaque(opaque_val, wrapper);
+            return opaque_val;
+        }
+
+        void* get_function_opaque_raw(JSValueConst val) {
+            JSClassID id = g_fn_meta_class_id.load(std::memory_order_relaxed);
+            if (id == 0) return nullptr;
+            auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, id));
+            return wrapper ? wrapper->ptr : nullptr;
+        }
+
+        JSValue bind_c_function_data(
+            JSContext* ctx,
+            JSCFunctionData* trampoline,
+            int length,
+            void* fn_ptr,
+            void (*deleter)(void*)
+        ) {
+            JSValue opaque_val = make_function_opaque_raw(ctx, fn_ptr, deleter);
+            JSValue fn_val = JS_NewCFunctionData(ctx, trampoline, length, 0, 1, &opaque_val);
+            JS_FreeValue(ctx, opaque_val);
+            return fn_val;
+        }
+
+        void set_class_proto(JSContext* ctx, JSClassID class_id, JSValue proto_dup) {
+            JS_SetClassProto(ctx, class_id, proto_dup);
+        }
+
+        JSValue make_constructor_function(
+            JSContext* ctx,
+            JSCFunctionData* ctor_trampoline,
+            JSValue proto_raw,
+            void* ctor_ptr,
+            void (*ctor_deleter)(void*)
+        ) {
+            if (ctor_ptr) {
+                JSValue ctor_val = bind_c_function_data(ctx, ctor_trampoline, 0, ctor_ptr, ctor_deleter);
+                JS_SetConstructorBit(ctx, ctor_val, true);
+                JS_SetConstructor(ctx, ctor_val, proto_raw);
+                return ctor_val;
+            }
+            return JS_NewObject(ctx);
+        }
+
+        void attach_static_method(
+            JSContext* ctx,
+            JSValue ctor_val,
+            std::string_view name,
+            JSCFunctionData* trampoline,
+            void* fn_ptr,
+            void (*fn_deleter)(void*)
+        ) {
+            JSAtom atom = JS_NewAtomLen(ctx, name.data(), name.size());
+            JSValue fn_val = bind_c_function_data(ctx, trampoline, 0, fn_ptr, fn_deleter);
+            JS_SetProperty(ctx, ctor_val, atom, fn_val);
+            JS_FreeAtom(ctx, atom);
+        }
+
+        void attach_instance_method(
+            JSContext* ctx,
+            JSValue proto_raw,
+            std::string_view name,
+            JSCFunctionData* trampoline,
+            void* fn_ptr,
+            void (*fn_deleter)(void*)
+        ) {
+            JSAtom atom = JS_NewAtomLen(ctx, name.data(), name.size());
+            JSValue fn_val = bind_c_function_data(ctx, trampoline, 0, fn_ptr, fn_deleter);
+            JS_SetProperty(ctx, proto_raw, atom, fn_val);
+            JS_FreeAtom(ctx, atom);
+        }
+
+        void attach_property(
+            JSContext* ctx,
+            JSValue proto_raw,
+            std::string_view name,
+            JSCFunctionData* getter_trampoline,
+            void* getter_ptr,
+            void (*getter_deleter)(void*),
+            JSCFunctionData* setter_trampoline,
+            void* setter_ptr,
+            void (*setter_deleter)(void*)
+        ) {
+            JSAtom atom = JS_NewAtomLen(ctx, name.data(), name.size());
+            JSValue getter_val = JS_UNDEFINED;
+            JSValue setter_val = JS_UNDEFINED;
+
+            if (getter_trampoline && getter_ptr) {
+                getter_val = bind_c_function_data(ctx, getter_trampoline, 0, getter_ptr, getter_deleter);
+            }
+            if (setter_trampoline && setter_ptr) {
+                setter_val = bind_c_function_data(ctx, setter_trampoline, 1, setter_ptr, setter_deleter);
+            }
+
+            JS_DefinePropertyGetSet(
+                ctx,
+                proto_raw,
+                atom,
+                getter_val,
+                setter_val,
+                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE
+            );
+            JS_FreeAtom(ctx, atom);
+        }
+
+    } // namespace detail
+
     // =========================================================================
-    // Value (from value.cpp)
+    // Value
     // =========================================================================
 
     Value::Value(JSContext* ctx, JSValue val, bool dup) noexcept
@@ -64,27 +256,21 @@ namespace qjspp {
     Value Value::make_array(JSContext* ctx) { return {ctx, JS_NewArray(ctx)}; }
 
     Value Value::make_function(JSContext* ctx, NativeFunction func) {
+
         if (!ctx) return {};
 
-        JSRuntime* rt = JS_GetRuntime(ctx);
         JSClassID class_id = g_native_fn_class_id.load(std::memory_order_relaxed);
-
-        if (class_id == 0) {
-            JS_NewClassID(rt, &class_id);
-            g_native_fn_class_id.store(class_id, std::memory_order_relaxed);
-        }
-
-        if (!JS_IsRegisteredClass(rt, class_id)) {
-            JSClassDef class_def{};
-            class_def.class_name = "CppNativeFunction";
-            class_def.finalizer = [](JSRuntime*, JSValue val) {
+        class_id = detail::ensure_class_id(
+            ctx,
+            class_id,
+            "CppNativeFunction",
+            [](JSRuntime*, JSValue val) {
                 JSClassID id = g_native_fn_class_id.load(std::memory_order_relaxed);
                 auto* fn = static_cast<NativeFunction*>(JS_GetOpaque(val, id));
                 delete fn;
-            };
-
-            JS_NewClass(rt, class_id, &class_def);
-        }
+            }
+        );
+        g_native_fn_class_id.store(class_id, std::memory_order_relaxed);
 
         auto* fn_ptr = new NativeFunction(std::move(func));
 
@@ -280,7 +466,7 @@ namespace qjspp {
     }
 
     // =========================================================================
-    // CallContext (from context.cpp)
+    // CallContext
     // =========================================================================
 
     Value CallContext::get_this() const {
@@ -295,8 +481,20 @@ namespace qjspp {
     }
 
     // =========================================================================
-    // ModuleBuilder (from module_builder.cpp)
+    // ModuleBuilder
     // =========================================================================
+
+    void ModuleBuilder::export_value(std::string_view export_name, Value val) {
+        exports_.emplace_back(std::string(export_name), std::move(val));
+    }
+
+    void ModuleBuilder::export_function(std::string_view export_name, NativeFunction func) {
+        export_value(export_name, Value::make_function(ctx_, std::move(func)));
+    }
+
+    void ModuleBuilder::export_class(std::string_view export_name, Value val) {
+        export_value(export_name, std::move(val));
+    }
 
     struct ModuleInitContext {
         std::vector<std::pair<std::string, Value>> exports;
@@ -353,8 +551,17 @@ namespace qjspp {
     }
 
     // =========================================================================
-    // Engine (from engine.cpp)
+    // Engine
     // =========================================================================
+
+    Engine Engine::micro()  { return Engine(1 * 1024 * 1024,   256 * 1024); }
+    Engine Engine::small()  { return Engine(8 * 1024 * 1024,   512 * 1024); }
+    Engine Engine::medium() { return Engine(32 * 1024 * 1024,  1024 * 1024); }
+    Engine Engine::large()  { return Engine(128 * 1024 * 1024, 2048 * 1024); }
+
+    QJSVersion Engine::version() {
+        return {QJS_VERSION_MAJOR, QJS_VERSION_MINOR, QJS_VERSION_PATCH};
+    }
 
     static std::string read_file_content(const std::filesystem::path& filepath) {
         std::ifstream file(filepath, std::ios::in | std::ios::binary);
