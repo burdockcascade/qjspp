@@ -1,9 +1,9 @@
 #include "qjspp.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -11,8 +11,8 @@
 namespace qjspp {
 
     namespace {
-        std::atomic<JSClassID> g_native_fn_class_id{0};
-        std::atomic<JSClassID> g_fn_meta_class_id{0};
+        std::mutex g_class_id_mutex;
+        JSClassID g_fn_meta_class_id{0};
     } // namespace
 
     std::string JsError::to_string() const {
@@ -45,8 +45,11 @@ namespace qjspp {
             void (*finalizer)(JSRuntime*, JSValue)
         ) {
             JSRuntime* rt = JS_GetRuntime(ctx);
-            if (class_id == 0) {
-                JS_NewClassID(rt, &class_id);
+            {
+                std::lock_guard<std::mutex> lock(g_class_id_mutex);
+                if (class_id == 0) {
+                    JS_NewClassID(rt, &class_id);
+                }
             }
             if (!JS_IsRegisteredClass(rt, class_id)) {
                 JSClassDef class_def{};
@@ -64,24 +67,15 @@ namespace qjspp {
         ) {
             if (!ctx || !fn_ptr) return JS_UNDEFINED;
 
-            JSRuntime* rt = JS_GetRuntime(ctx);
-            JSClassID class_id = g_fn_meta_class_id.load(std::memory_order_relaxed);
-
-            if (class_id == 0) {
-                JS_NewClassID(rt, &class_id);
-                g_fn_meta_class_id.store(class_id, std::memory_order_relaxed);
-            }
-
-            if (!JS_IsRegisteredClass(rt, class_id)) {
-                JSClassDef class_def{};
-                class_def.class_name = "CppFunctionMetadata";
-                class_def.finalizer = [](JSRuntime*, JSValue val) {
-                    JSClassID current_id = g_fn_meta_class_id.load(std::memory_order_relaxed);
-                    auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, current_id));
+            JSClassID class_id = ensure_class_id(
+                ctx,
+                g_fn_meta_class_id,
+                "CppFunctionMetadata",
+                [](JSRuntime*, JSValue val) {
+                    auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, g_fn_meta_class_id));
                     delete wrapper;
-                };
-                JS_NewClass(rt, class_id, &class_def);
-            }
+                }
+            );
 
             auto* wrapper = new TypeErasedFn{
                 .ptr = fn_ptr,
@@ -99,9 +93,8 @@ namespace qjspp {
         }
 
         void* get_function_opaque_raw(JSValueConst val) {
-            JSClassID id = g_fn_meta_class_id.load(std::memory_order_relaxed);
-            if (id == 0) return nullptr;
-            auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, id));
+            if (g_fn_meta_class_id == 0) return nullptr;
+            auto* wrapper = static_cast<TypeErasedFn*>(JS_GetOpaque(val, g_fn_meta_class_id));
             return wrapper ? wrapper->ptr : nullptr;
         }
 
@@ -256,27 +249,11 @@ namespace qjspp {
     Value Value::make_array(JSContext* ctx) { return {ctx, JS_NewArray(ctx)}; }
 
     Value Value::make_function(JSContext* ctx, NativeFunction func) {
-
         if (!ctx) return {};
 
-        JSClassID class_id = g_native_fn_class_id.load(std::memory_order_relaxed);
-        class_id = detail::ensure_class_id(
-            ctx,
-            class_id,
-            "CppNativeFunction",
-            [](JSRuntime*, JSValue val) {
-                JSClassID id = g_native_fn_class_id.load(std::memory_order_relaxed);
-                auto* fn = static_cast<NativeFunction*>(JS_GetOpaque(val, id));
-                delete fn;
-            }
-        );
-        g_native_fn_class_id.store(class_id, std::memory_order_relaxed);
-
         auto* fn_ptr = new NativeFunction(std::move(func));
-
         auto trampoline = [](JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int, JSValue* data) -> JSValue {
-            JSClassID id = g_native_fn_class_id.load(std::memory_order_relaxed);
-            auto* fn = static_cast<NativeFunction*>(JS_GetOpaque(data[0], id));
+            auto* fn = get_function_opaque<NativeFunction>(data[0]);
             if (!fn || !*fn) {
                 return JS_ThrowTypeError(ctx, "Native function pointer is null or invalid");
             }
@@ -292,12 +269,13 @@ namespace qjspp {
             }
         };
 
-        JSValue opaque_val = JS_NewObjectClass(ctx, class_id);
-        JS_SetOpaque(opaque_val, fn_ptr);
-
-        JSValue func_val = JS_NewCFunctionData(ctx, trampoline, 0, 0, 1, &opaque_val);
-        JS_FreeValue(ctx, opaque_val);
-
+        JSValue func_val = detail::bind_c_function_data(
+            ctx,
+            trampoline,
+            0,
+            fn_ptr,
+            [](void* p) { delete static_cast<NativeFunction*>(p); }
+        );
         return {ctx, func_val, false};
     }
 
@@ -362,12 +340,13 @@ namespace qjspp {
 
     std::optional<std::string> Value::as_string() const noexcept {
         if (!ctx_ || is_undefined() || is_null()) return std::nullopt;
-        const char* str = JS_ToCString(ctx_, val_);
+        size_t len = 0;
+        const char* str = JS_ToCStringLen(ctx_, &len, val_);
         if (!str) {
             clear_exception();
             return std::nullopt;
         }
-        std::string result(str);
+        std::string result(str, len);
         JS_FreeCString(ctx_, str);
         return result;
     }
@@ -511,29 +490,30 @@ namespace qjspp {
             name_.c_str(),
             [](JSContext* ctx, JSModuleDef* m) -> int {
                 JSValue meta = JS_GetImportMeta(ctx, m);
-                JSValue ptr_val = JS_GetPropertyStr(ctx, meta, "_mod_ctx");
+                JSAtom ctx_atom = JS_NewAtom(ctx, "_mod_ctx");
+                JSValue ctx_val = JS_GetProperty(ctx, meta, ctx_atom);
 
-                int64_t raw_ptr = 0;
-                if (JS_ToInt64(ctx, &raw_ptr, ptr_val) < 0 || raw_ptr == 0) {
-                    JS_FreeValue(ctx, ptr_val);
+                auto* context_data = static_cast<ModuleInitContext*>(detail::get_function_opaque_raw(ctx_val));
+                JS_FreeValue(ctx, ctx_val);
+
+                if (!context_data) {
+                    JS_FreeAtom(ctx, ctx_atom);
                     JS_FreeValue(ctx, meta);
                     return -1;
                 }
 
-                auto* context_data = reinterpret_cast<ModuleInitContext*>(static_cast<intptr_t>(raw_ptr));
-                JS_FreeValue(ctx, ptr_val);
-
                 for (auto& [export_name, val] : context_data->exports) {
                     if (JS_SetModuleExport(ctx, m, export_name.c_str(), val.clone().release()) < 0) {
+                        JS_DeleteProperty(ctx, meta, ctx_atom, 0);
+                        JS_FreeAtom(ctx, ctx_atom);
                         JS_FreeValue(ctx, meta);
-                        delete context_data;
                         return -1;
                     }
                 }
 
-                JS_DeleteProperty(ctx, meta, JS_NewAtom(ctx, "_mod_ctx"), 0);
+                JS_DeleteProperty(ctx, meta, ctx_atom, 0);
+                JS_FreeAtom(ctx, ctx_atom);
                 JS_FreeValue(ctx, meta);
-                delete context_data;
                 return 0;
             }
         );
@@ -545,8 +525,12 @@ namespace qjspp {
         }
 
         JSValue meta = JS_GetImportMeta(ctx_, mod);
-        ModuleInitContext* raw_init_ctx = init_ctx.release();
-        JS_SetPropertyStr(ctx_, meta, "_mod_ctx", JS_NewInt64(ctx_, reinterpret_cast<intptr_t>(raw_init_ctx)));
+        JSValue opaque_ctx = detail::make_function_opaque_raw(
+            ctx_,
+            init_ctx.release(),
+            [](void* p) { delete static_cast<ModuleInitContext*>(p); }
+        );
+        JS_SetPropertyStr(ctx_, meta, "_mod_ctx", opaque_ctx);
         JS_FreeValue(ctx_, meta);
     }
 
@@ -661,6 +645,15 @@ namespace qjspp {
         }
 
         if (exception_val.is_object()) {
+            if (exception_val.has("name")) {
+                try {
+                    Value name_val = exception_val.get("name");
+                    if (name_val.is_string()) {
+                        err.name = name_val.to_string();
+                    }
+                } catch (...) {}
+            }
+
             if (exception_val.has("stack")) {
                 try {
                     Value stack_val = exception_val.get("stack");
@@ -693,9 +686,10 @@ namespace qjspp {
     }
 
     std::expected<Value, JsError> Engine::eval(std::string_view code, const char* filename, int eval_flags) const {
+        const std::string buf(code);
         Value result(
             ctx_,
-            JS_Eval(ctx_, code.data(), code.size(), filename, eval_flags),
+            JS_Eval(ctx_, buf.c_str(), buf.size(), filename ? filename : "<eval>", eval_flags),
             false
         );
 
@@ -707,9 +701,10 @@ namespace qjspp {
     }
 
     void Engine::exec(const std::string_view code, const char* filename, const int eval_flags) const {
+        const std::string buf(code);
         Value result(
             ctx_,
-            JS_Eval(ctx_, code.data(), code.size(), filename, eval_flags),
+            JS_Eval(ctx_, buf.c_str(), buf.size(), filename ? filename : "<main>", eval_flags),
             false
         );
 

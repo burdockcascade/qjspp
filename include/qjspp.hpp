@@ -283,18 +283,12 @@ namespace qjspp {
 
         JSValue obj = JS_NewObjectClass(ctx, class_id);
         if (JS_IsException(obj)) {
+            JSValue exc = JS_GetException(ctx);
+            JS_FreeValue(ctx, exc);
             return make_undefined(ctx);
         }
 
-        T* raw_ptr = ptr.release();
-        JS_SetOpaque(obj, raw_ptr);
-
-        JSValue proto = JS_GetClassProto(ctx, class_id);
-        if (!JS_IsUndefined(proto)) {
-            JS_SetPrototype(ctx, obj, proto);
-            JS_FreeValue(ctx, proto);
-        }
-
+        JS_SetOpaque(obj, ptr.release());
         return Value(ctx, obj, false);
     }
 
@@ -388,14 +382,15 @@ namespace qjspp {
             void (*setter_deleter)(void*) = nullptr;
 
             if (setter) {
-                setter_trampoline = [](JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int, JSValue* data) -> JSValue {
+                setter_trampoline = [](JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int, JSValue* data) -> JSValue {
                     try {
                         auto* fn_ptr = get_function_opaque<PropertySetterFunc>(data[0]);
                         auto* inst = static_cast<T*>(JS_GetOpaque(this_val, ClassId<T>::id));
                         if (!inst || !fn_ptr || !*fn_ptr) {
                             return JS_ThrowTypeError(ctx, "Invalid Native Object Instance or Setter");
                         }
-                        (*fn_ptr)(inst, Value(ctx, argv[0], true));
+                        Value val = argc > 0 ? Value(ctx, argv[0], true) : Value::make_undefined(ctx);
+                        (*fn_ptr)(inst, val);
                         return JS_UNDEFINED;
                     } catch (const std::exception& e) {
                         return JS_ThrowTypeError(ctx, "%s", e.what());
@@ -498,15 +493,18 @@ namespace qjspp {
                 if constexpr (std::is_same_v<DecayedT, bool>) {
                     return Value::make_bool(ctx, self->*member);
                 } else if constexpr (std::is_same_v<DecayedT, std::string>) {
-                    return Value::make_string(ctx, (self->*member).c_str());
-                } else if constexpr (std::is_same_v<DecayedT, const char*>) {
                     return Value::make_string(ctx, self->*member);
+                } else if constexpr (std::is_same_v<DecayedT, const char*>) {
+                    const char* s = self->*member;
+                    return s ? Value::make_string(ctx, s) : Value::make_null(ctx);
                 } else if constexpr (std::is_enum_v<DecayedT>) {
                     using Underlying = std::underlying_type_t<DecayedT>;
                     return Value::make_int(ctx, static_cast<int32_t>(static_cast<Underlying>(self->*member)));
                 } else if constexpr (std::is_integral_v<DecayedT>) {
                     if constexpr (std::is_unsigned_v<DecayedT> && sizeof(DecayedT) >= 4) {
                         return Value::make_double(ctx, static_cast<double>(self->*member));
+                    } else if constexpr (std::is_signed_v<DecayedT> && sizeof(DecayedT) == 8) {
+                        return Value::make_long(ctx, static_cast<int64_t>(self->*member));
                     } else {
                         return Value::make_int(ctx, static_cast<int32_t>(self->*member));
                     }
@@ -529,6 +527,8 @@ namespace qjspp {
                 } else if constexpr (std::is_integral_v<DecayedT>) {
                     if constexpr (std::is_unsigned_v<DecayedT> && sizeof(DecayedT) >= 4) {
                         self->*member = static_cast<DecayedT>(val.to_double());
+                    } else if constexpr (std::is_signed_v<DecayedT> && sizeof(DecayedT) == 8) {
+                        self->*member = static_cast<DecayedT>(val.to_long());
                     } else {
                         self->*member = static_cast<DecayedT>(val.to_int());
                     }
