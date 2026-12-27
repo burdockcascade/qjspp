@@ -106,6 +106,9 @@ namespace qjspp {
             void (*deleter)(void*)
         ) {
             JSValue opaque_val = make_function_opaque_raw(ctx, fn_ptr, deleter);
+            if (JS_IsUndefined(opaque_val)) {
+                return JS_UNDEFINED;
+            }
             JSValue fn_val = JS_NewCFunctionData(ctx, trampoline, length, 0, 1, &opaque_val);
             JS_FreeValue(ctx, opaque_val);
             return fn_val;
@@ -244,7 +247,9 @@ namespace qjspp {
     Value Value::make_int(JSContext* ctx, int32_t v) { return {ctx, JS_NewInt32(ctx, v)}; }
     Value Value::make_long(JSContext* ctx, int64_t v) { return {ctx, JS_NewInt64(ctx, v)}; }
     Value Value::make_double(JSContext* ctx, double v) { return {ctx, JS_NewFloat64(ctx, v)}; }
-    Value Value::make_string(JSContext* ctx, std::string_view str) { return {ctx, JS_NewStringLen(ctx, str.data(), str.size())}; }
+    Value Value::make_string(JSContext* ctx, std::string_view str) {
+        return {ctx, JS_NewStringLen(ctx, str.data() ? str.data() : "", str.size())};
+    }
     Value Value::make_object(JSContext* ctx) { return {ctx, JS_NewObject(ctx)}; }
     Value Value::make_array(JSContext* ctx) { return {ctx, JS_NewArray(ctx)}; }
 
@@ -286,7 +291,7 @@ namespace qjspp {
     bool Value::is_string() const noexcept { return JS_IsString(val_); }
     bool Value::is_object() const noexcept { return JS_IsObject(val_); }
     bool Value::is_exception() const noexcept { return JS_IsException(val_); }
-    bool Value::is_function() const noexcept { return JS_IsFunction(ctx_, val_); }
+    bool Value::is_function() const noexcept { return ctx_ && JS_IsFunction(ctx_, val_); }
     bool Value::is_array() const noexcept { return JS_IsArray(val_); }
 
     void Value::clear_exception() const noexcept {
@@ -298,7 +303,12 @@ namespace qjspp {
 
     std::optional<bool> Value::as_bool() const noexcept {
         if (!ctx_ || is_undefined() || is_null()) return std::nullopt;
-        return JS_ToBool(ctx_, val_) != 0;
+        const int res = JS_ToBool(ctx_, val_);
+        if (res < 0) {
+            clear_exception();
+            return std::nullopt;
+        }
+        return res != 0;
     }
 
     std::optional<int32_t> Value::as_int() const noexcept {
@@ -479,8 +489,8 @@ namespace qjspp {
         std::vector<std::pair<std::string, Value>> exports;
     };
 
-    void ModuleBuilder::finalize() {
-        if (!ctx_) return;
+    bool ModuleBuilder::finalize() {
+        if (!ctx_) return false;
 
         auto init_ctx = std::make_unique<ModuleInitContext>();
         init_ctx->exports = std::move(exports_);
@@ -518,10 +528,10 @@ namespace qjspp {
             }
         );
 
-        if (!mod) return;
+        if (!mod) return false;
 
         for (const auto& [export_name, _] : init_ctx->exports) {
-            if (JS_AddModuleExport(ctx_, mod, export_name.c_str()) < 0) return;
+            if (JS_AddModuleExport(ctx_, mod, export_name.c_str()) < 0) return false;
         }
 
         JSValue meta = JS_GetImportMeta(ctx_, mod);
@@ -532,6 +542,7 @@ namespace qjspp {
         );
         JS_SetPropertyStr(ctx_, meta, "_mod_ctx", opaque_ctx);
         JS_FreeValue(ctx_, meta);
+        return true;
     }
 
     // =========================================================================
@@ -561,9 +572,9 @@ namespace qjspp {
         file.seekg(0, std::ios::beg);
 
         std::string content;
-        content.resize_and_overwrite(size, [&file](char* buf, size_t n) {
-            file.read(buf, n);
-            return file.gcount();
+        content.resize_and_overwrite(static_cast<std::size_t>(size), [&file](char* buf, std::size_t n) -> std::size_t {
+            file.read(buf, static_cast<std::streamsize>(n));
+            return static_cast<std::size_t>(file.gcount());
         });
 
         return content;

@@ -427,6 +427,9 @@ namespace qjspp {
 
                     CallContext args(ctx, this_val, argc, argv);
                     std::unique_ptr<T> instance = (*ctor_ptr)(args);
+                    if (!instance) {
+                        return JS_ThrowTypeError(ctx, "Native constructor returned null");
+                    }
                     return Value::make_native_object(ctx, std::move(instance)).release();
                 } catch (const std::exception& e) {
                     return JS_ThrowTypeError(ctx, "%s", e.what());
@@ -552,7 +555,7 @@ namespace qjspp {
         void export_value(std::string_view export_name, Value val);
         void export_function(std::string_view export_name, NativeFunction func);
         void export_class(std::string_view export_name, Value val);
-        void finalize();
+        bool finalize();
 
     private:
         JSContext* ctx_{nullptr};
